@@ -4,6 +4,10 @@ const stopStreamBtn = document.getElementById('stop-stream-btn');
 const statusEl = document.getElementById('status');
 const usernameEl = document.getElementById('username');
 const overlay = document.getElementById('overlay');
+const streamOptions = document.getElementById('stream-options');
+const webcamCheckbox = document.getElementById('webcam-checkbox');
+const micCheckbox = document.getElementById('mic-checkbox');
+const tabCheckbox = document.getElementById('tab-checkbox');
 
 const room = new WebsimSocket();
 
@@ -21,11 +25,68 @@ const MIME_TYPE = 'video/webm; codecs="opus,vp8"';
 
 const startBroadcasting = async () => {
     try {
-        localStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+        const wantWebcam = webcamCheckbox.checked;
+        const wantMic = micCheckbox.checked;
+        const wantTab = tabCheckbox.checked;
+
+        if (!wantWebcam && !wantMic && !wantTab) {
+            alert("Please select at least one streaming source (Webcam, Microphone, or Share Tab).");
+            return;
+        }
+
+        const streamsToCombine = [];
+        
+        if (wantTab) {
+            try {
+                const displayStream = await navigator.mediaDevices.getDisplayMedia({
+                    video: true,
+                    audio: true // User can choose to share tab audio
+                });
+                streamsToCombine.push(displayStream);
+            } catch (e) {
+                console.log("Screen share prompt was cancelled or failed.", e);
+                // Don't proceed if they intended to share but cancelled.
+                 if (!wantWebcam && !wantMic) return;
+            }
+        }
+
+        if (wantWebcam || wantMic) {
+             try {
+                const userStream = await navigator.mediaDevices.getUserMedia({
+                    video: wantWebcam,
+                    audio: wantMic
+                });
+                streamsToCombine.push(userStream);
+            } catch (e) {
+                console.error("Could not get user media", e);
+                 if (streamsToCombine.length === 0) {
+                     statusEl.textContent = `Error: ${e.message}`;
+                     return;
+                 }
+            }
+        }
+        
+        if (streamsToCombine.length === 0) {
+            console.log("No streams were acquired.");
+            return;
+        }
+
+        localStream = new MediaStream();
+        streamsToCombine.forEach(stream => {
+            stream.getTracks().forEach(track => {
+                localStream.addTrack(track);
+            });
+        });
+        
+        // Stop stream if user stops sharing via browser UI
+        localStream.getVideoTracks()[0].addEventListener('ended', stopBroadcasting);
+
+
         videoPlayer.srcObject = localStream;
         videoPlayer.muted = true; // Mute local preview
         isBroadcasting = true;
 
+        streamOptions.classList.add('hidden');
         startStreamBtn.classList.add('hidden');
         stopStreamBtn.classList.remove('hidden');
         statusEl.textContent = 'Status: Streaming';
@@ -89,6 +150,7 @@ const stopBroadcasting = async () => {
     
     startStreamBtn.classList.remove('hidden');
     stopStreamBtn.classList.add('hidden');
+    streamOptions.classList.remove('hidden');
     
     // Only clear broadcaster if I am the one who was broadcasting
     if (broadcasterId === room.clientId) {
@@ -128,6 +190,7 @@ const startReceiving = () => {
     overlay.classList.add('hidden');
     startStreamBtn.disabled = true;
     stopStreamBtn.classList.add('hidden');
+    streamOptions.classList.add('hidden');
 };
 
 const stopReceiving = () => {
@@ -183,6 +246,7 @@ function updateUI() {
         startStreamBtn.disabled = false;
         startStreamBtn.classList.remove('hidden');
         stopStreamBtn.classList.add('hidden');
+        streamOptions.classList.remove('hidden');
     }
 }
 
@@ -226,4 +290,3 @@ async function initialize() {
 }
 
 initialize();
-
