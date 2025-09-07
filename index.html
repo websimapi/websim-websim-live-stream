@@ -23,6 +23,11 @@
             <button id="start-stream-btn">Start Streaming</button>
             <button id="stop-stream-btn" class="hidden">Stop Streaming</button>
         </div>
+        <div id="quality-control" class="hidden">
+            <label for="quality-slider">Stream Quality:</label>
+            <input type="range" id="quality-slider" min="100000" max="2000000" step="100000" value="500000">
+            <span id="quality-value">500 kbps</span>
+        </div>
         <p id="status">Status: Connecting...</p>
         <p>Your Username: <span id="username"></span></p>
     </div>

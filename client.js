@@ -8,6 +8,9 @@ const streamOptions = document.getElementById('stream-options');
 const webcamCheckbox = document.getElementById('webcam-checkbox');
 const micCheckbox = document.getElementById('mic-checkbox');
 const tabCheckbox = document.getElementById('tab-checkbox');
+const qualityControl = document.getElementById('quality-control');
+const qualitySlider = document.getElementById('quality-slider');
+const qualityValue = document.getElementById('quality-value');
 
 const room = new WebsimSocket();
 
@@ -27,6 +30,7 @@ const MIME_TYPE = 'video/webm; codecs="opus,vp8"';
 
 const startBroadcasting = async () => {
     try {
+        console.log('[BROADCASTER] Attempting to start broadcast...');
         const wantWebcam = webcamCheckbox.checked;
         const wantMic = micCheckbox.checked;
         const wantTab = tabCheckbox.checked;
@@ -46,7 +50,7 @@ const startBroadcasting = async () => {
                 });
                 streamsToCombine.push(displayStream);
             } catch (e) {
-                console.log("Screen share prompt was cancelled or failed.", e);
+                console.log("[BROADCASTER] Screen share prompt was cancelled or failed.", e);
                 // Don't proceed if they intended to share but cancelled.
                  if (!wantWebcam && !wantMic) return;
             }
@@ -60,7 +64,7 @@ const startBroadcasting = async () => {
                 });
                 streamsToCombine.push(userStream);
             } catch (e) {
-                console.error("Could not get user media", e);
+                console.error("[BROADCASTER] Could not get user media", e);
                  if (streamsToCombine.length === 0) {
                      statusEl.textContent = `Error: ${e.message}`;
                      return;
@@ -69,7 +73,7 @@ const startBroadcasting = async () => {
         }
         
         if (streamsToCombine.length === 0) {
-            console.log("No streams were acquired.");
+            console.log("[BROADCASTER] No streams were acquired. Aborting broadcast start.");
             return;
         }
 
@@ -81,7 +85,10 @@ const startBroadcasting = async () => {
         });
         
         // Stop stream if user stops sharing via browser UI
-        localStream.getVideoTracks()[0].addEventListener('ended', stopBroadcasting);
+        const videoTrack = localStream.getVideoTracks()[0];
+        if (videoTrack) {
+            videoTrack.addEventListener('ended', stopBroadcasting);
+        }
 
 
         videoPlayer.srcObject = localStream;
@@ -89,52 +96,42 @@ const startBroadcasting = async () => {
         isBroadcasting = true;
 
         streamOptions.classList.add('hidden');
+        qualityControl.classList.add('hidden');
         startStreamBtn.classList.add('hidden');
         stopStreamBtn.classList.remove('hidden');
         statusEl.textContent = 'Status: Streaming';
         overlay.classList.add('hidden');
 
         // Announce broadcasting
+        console.log('[BROADCASTER] Announcing stream start to room.');
         await room.updateRoomState({
             broadcaster: {
                 id: room.clientId,
                 username: room.peers[room.clientId].username,
                 startTime: Date.now()
-            }
+            },
+            // Clear any old chunk data
+            first_chunk: null 
         });
         broadcasterId = room.clientId;
+        
+        const bitrate = parseInt(qualitySlider.value, 10);
+        console.log(`[BROADCASTER] Initializing MediaRecorder with mimeType: '${MIME_TYPE}' and bitrate: ${bitrate} bps.`);
+        mediaRecorder = new MediaRecorder(localStream, { mimeType: MIME_TYPE, videoBitsPerSecond: bitrate });
 
-        mediaRecorder = new MediaRecorder(localStream, { mimeType: MIME_TYPE });
-
-        const sendChunk = (event) => {
+        mediaRecorder.addEventListener('dataavailable', (event) => {
             if (event.data && event.data.size > 0) {
                 event.data.arrayBuffer().then(buffer => {
                     if (room.peers[room.clientId] && isBroadcasting) { // check if still connected
-                        // Send all chunks via room.send
+                        console.log(`[BROADCASTER] Sending chunk, size: ${buffer.byteLength}`);
                         room.send({ type: 'video_chunk', payload: buffer });
                     }
                 });
             }
-        };
-        
-        const sendFirstChunk = (event) => {
-            if (event.data && event.data.size > 0) {
-                 event.data.arrayBuffer().then(buffer => {
-                    // This first chunk contains initialization data. Store it for late joiners.
-                    room.updateRoomState({ first_chunk: Array.from(new Uint8Array(buffer)) });
-                });
-                // Send this first chunk via the regular channel too.
-                sendChunk(event);
-                // Remove this specific listener after it has run once
-                mediaRecorder.removeEventListener('dataavailable', sendFirstChunk);
-                // All subsequent chunks will be handled by the 'sendChunk' listener
-            }
-        };
-
-        mediaRecorder.addEventListener('dataavailable', sendFirstChunk);
-        mediaRecorder.addEventListener('dataavailable', sendChunk);
+        });
         
         mediaRecorder.start(1000); // chunk every 1 second
+        console.log('[BROADCASTER] MediaRecorder started, chunking every 1000ms.');
 
     } catch (err) {
         console.error('Error starting stream:', err);
@@ -144,13 +141,16 @@ const startBroadcasting = async () => {
 };
 
 const stopBroadcasting = async () => {
+    console.log('[BROADCASTER] Stopping broadcast.');
     if (!isBroadcasting) return;
 
     if (mediaRecorder && mediaRecorder.state === 'recording') {
         mediaRecorder.stop();
+        console.log('[BROADCASTER] MediaRecorder stopped.');
     }
     if (localStream) {
         localStream.getTracks().forEach(track => track.stop());
+        console.log('[BROADCASTER] Local media tracks stopped.');
     }
     localStream = null;
     mediaRecorder = null;
@@ -162,9 +162,11 @@ const stopBroadcasting = async () => {
     startStreamBtn.classList.remove('hidden');
     stopStreamBtn.classList.add('hidden');
     streamOptions.classList.remove('hidden');
+    qualityControl.classList.remove('hidden');
     
     // Only clear broadcaster if I am the one who was broadcasting
     if (broadcasterId === room.clientId) {
+        console.log('[BROADCASTER] Clearing broadcaster status from room state.');
         await room.updateRoomState({ broadcaster: null, first_chunk: null });
         broadcasterId = null;
         updateUI();
@@ -175,7 +177,11 @@ const stopBroadcasting = async () => {
 // --- Viewer Functions ---
 
 const startReceiving = () => {
-    if (isReceiving) return;
+    console.log('[VIEWER] Attempting to start receiving stream.');
+    if (isReceiving) {
+        console.log('[VIEWER] Already receiving, aborting.');
+        return;
+    }
     isReceiving = true;
     
     mediaSource = new MediaSource();
@@ -183,24 +189,26 @@ const startReceiving = () => {
     videoPlayer.muted = false; // Unmute for viewers
 
     mediaSource.addEventListener('sourceopen', () => {
+        console.log('[VIEWER] MediaSource opened.');
         try {
             sourceBuffer = mediaSource.addSourceBuffer(MIME_TYPE);
             sourceBuffer.mode = 'sequence';
+            console.log(`[VIEWER] SourceBuffer created with mode: ${sourceBuffer.mode}.`);
 
             // Add an 'updateend' listener to process the next chunk in the queue
             sourceBuffer.addEventListener('updateend', () => {
                 isAppending = false;
+                // console.log('[VIEWER] SourceBuffer update ended. Buffered time:', sourceBuffer.buffered.length ? sourceBuffer.buffered.end(0) : '0');
                 processChunkQueue(); // Process next chunk
             });
 
-            // If we have the first chunk from roomState (for late joiners), add it to the queue
-            if (room.roomState.first_chunk) {
-                const firstChunk = new Uint8Array(room.roomState.first_chunk);
-                chunkQueue.unshift(firstChunk.buffer); // Add to the front
-            }
+            // The 'first_chunk' logic is removed from here as it was problematic.
+            // This means joining mid-stream is currently broken.
+            // A robust solution would involve requesting the init segment from the broadcaster.
+            
             processChunkQueue(); // Start processing the queue
         } catch (e) {
-            console.error('Exception creating source buffer:', e);
+            console.error('[VIEWER] Exception creating source buffer:', e);
         }
     });
 
@@ -209,21 +217,25 @@ const startReceiving = () => {
     startStreamBtn.disabled = true;
     stopStreamBtn.classList.add('hidden');
     streamOptions.classList.add('hidden');
+    qualityControl.classList.add('hidden');
 };
 
 const stopReceiving = () => {
+    console.log('[VIEWER] Stopping receiving stream.');
     if (!isReceiving) return;
     isReceiving = false;
     
+    console.log(`[VIEWER] Clearing chunk queue. Size was: ${chunkQueue.length}`);
     chunkQueue.length = 0; // Clear the queue
 
     if (mediaSource && mediaSource.readyState === 'open') {
         try {
             if (sourceBuffer && !sourceBuffer.updating) {
                  mediaSource.endOfStream();
+                 console.log('[VIEWER] MediaSource stream ended.');
             }
         } catch (e) {
-            console.error('Error ending stream:', e);
+            console.error('[VIEWER] Error ending MediaSource stream:', e);
         }
     }
     mediaSource = null;
@@ -242,13 +254,14 @@ const processChunkQueue = () => {
     isAppending = true;
     const chunk = chunkQueue.shift();
     try {
+        // console.log(`[VIEWER] Appending buffer of size ${chunk.byteLength}. Queue size: ${chunkQueue.length}`);
         sourceBuffer.appendBuffer(chunk);
     } catch (e) {
-        console.error('Error appending buffer:', e);
+        console.error('[VIEWER] Error appending buffer:', e);
         // If append fails, reset state to allow retrying
         isAppending = false; 
         if (e.name === 'QuotaExceededError') {
-             console.warn('Buffer quota exceeded. Clearing buffer.');
+             console.warn('[VIEWER] Buffer quota exceeded. This can happen if the browser buffer is full.');
              // Advanced handling could go here, e.g., clearing some buffered ranges
         }
     }
@@ -257,22 +270,44 @@ const processChunkQueue = () => {
 // --- UI and State Management ---
 
 function updateUI() {
+    console.log('UI UPDATE: Checking room state...');
     const currentBroadcaster = room.roomState.broadcaster;
     broadcasterId = currentBroadcaster ? currentBroadcaster.id : null;
     
     if (currentBroadcaster) {
+        console.log(`UI UPDATE: Broadcaster found: ${currentBroadcaster.username} (${currentBroadcaster.id})`);
         if (currentBroadcaster.id === room.clientId) {
             // I am the broadcaster
-            if (!isBroadcasting) startBroadcasting();
+            if (!isBroadcasting) {
+                console.log('UI UPDATE: I should be broadcasting, but am not. Starting...');
+                startBroadcasting();
+            } else {
+                console.log('UI UPDATE: I am correctly broadcasting.');
+            }
         } else {
             // Someone else is broadcasting
-            if (isBroadcasting) stopBroadcasting(); // Stop my stream if I was streaming
-            if (!isReceiving) startReceiving();
+            if (isBroadcasting) {
+                console.log('UI UPDATE: Someone else is broadcasting, but I was too. Stopping my broadcast.');
+                stopBroadcasting();
+            }
+            if (!isReceiving) {
+                 console.log('UI UPDATE: Someone else is broadcasting and I am not watching. Starting to receive.');
+                 startReceiving();
+            } else {
+                 console.log('UI UPDATE: I am correctly watching the stream.');
+            }
         }
     } else {
         // No one is broadcasting
-        if (isBroadcasting) stopBroadcasting();
-        if (isReceiving) stopReceiving();
+        console.log('UI UPDATE: No broadcaster present.');
+        if (isBroadcasting) {
+            console.log('UI UPDATE: I was broadcasting, but room state says no one is. Stopping.');
+            stopBroadcasting();
+        }
+        if (isReceiving) {
+            console.log('UI UPDATE: I was watching, but room state says no one is broadcasting. Stopping.');
+            stopReceiving();
+        }
         statusEl.textContent = 'Status: Ready to stream';
         overlay.classList.remove('hidden');
         overlay.textContent = 'No one is streaming.';
@@ -280,6 +315,7 @@ function updateUI() {
         startStreamBtn.classList.remove('hidden');
         stopStreamBtn.classList.add('hidden');
         streamOptions.classList.remove('hidden');
+        qualityControl.classList.remove('hidden');
     }
 }
 
@@ -290,18 +326,21 @@ async function initialize() {
     
     usernameEl.textContent = room.peers[room.clientId].username;
     statusEl.textContent = 'Status: Connected';
+    console.log(`Initialized. Client ID: ${room.clientId}, Username: ${room.peers[room.clientId].username}`);
     
     // Initial UI setup
     updateUI();
 
     // Listen for room state changes (e.g., broadcaster joining/leaving)
     room.subscribeRoomState((state) => {
+        console.log('Room state updated:', state);
         updateUI();
     });
 
     // Handle incoming video chunks
     room.onmessage = (event) => {
         if (event.data.type === 'video_chunk' && isReceiving) {
+            // console.log(`[VIEWER] Received chunk of size ${event.data.payload.byteLength} from ${event.data.username}`);
             chunkQueue.push(event.data.payload);
             processChunkQueue();
         }
@@ -309,6 +348,11 @@ async function initialize() {
     
     startStreamBtn.onclick = startBroadcasting;
     stopStreamBtn.onclick = stopBroadcasting;
+
+    qualitySlider.addEventListener('input', () => {
+        const valueInKbps = Math.round(qualitySlider.value / 1000);
+        qualityValue.textContent = `${valueInKbps} kbps`;
+    });
 
     window.addEventListener('beforeunload', () => {
         if(isBroadcasting) {

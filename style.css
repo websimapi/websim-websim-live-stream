@@ -121,6 +121,29 @@ button:disabled {
     background-color: #c70000;
 }
 
+#quality-control {
+    margin-top: 1rem;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    gap: 0.5rem;
+}
+
+#quality-control label {
+    font-size: 0.9rem;
+}
+
+#quality-slider {
+    width: 200px;
+}
+
+#quality-value {
+    font-family: monospace;
+    font-size: 0.9rem;
+    min-width: 80px;
+    text-align: left;
+}
+
 #status {
     margin-top: 1rem;
     color: #aaa;
