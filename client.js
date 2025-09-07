@@ -104,25 +104,32 @@ const startBroadcasting = async () => {
 
         mediaRecorder = new MediaRecorder(localStream, { mimeType: MIME_TYPE });
 
-        mediaRecorder.ondataavailable = (event) => {
+        const sendChunk = (event) => {
             if (event.data && event.data.size > 0) {
                 event.data.arrayBuffer().then(buffer => {
-                     if (room.peers[room.clientId]) { // check if still connected
+                    if (room.peers[room.clientId] && isBroadcasting) { // check if still connected
                         room.send({ type: 'video_chunk', payload: buffer });
-                     }
+                    }
                 });
             }
         };
         
-        // Send initial chunk for MediaSource setup on viewer side
-        mediaRecorder.addEventListener('dataavailable', (event) => {
+        const sendFirstChunk = (event) => {
             if (event.data && event.data.size > 0) {
                  event.data.arrayBuffer().then(buffer => {
+                    // This first chunk contains initialization data for the MediaSource
                     room.updateRoomState({ first_chunk: Array.from(new Uint8Array(buffer)) });
                 });
+                // Send this first chunk via the regular channel too, for good measure
+                sendChunk(event);
+                // Remove this specific listener after it has run once
+                mediaRecorder.removeEventListener('dataavailable', sendFirstChunk);
             }
-        }, { once: true });
+        };
 
+        mediaRecorder.addEventListener('dataavailable', sendFirstChunk);
+        mediaRecorder.addEventListener('dataavailable', sendChunk);
+        
         mediaRecorder.start(1000); // chunk every 1 second
 
     } catch (err) {
@@ -177,7 +184,7 @@ const startReceiving = () => {
             sourceBuffer.mode = 'sequence';
 
             // If we already have the first chunk, append it.
-            if (room.roomState.first_chunk) {
+            if (room.roomState.first_chunk && sourceBuffer.buffered.length === 0) {
                 const firstChunk = new Uint8Array(room.roomState.first_chunk);
                 appendBuffer(firstChunk.buffer);
             }
@@ -275,7 +282,10 @@ async function initialize() {
     // Handle incoming video chunks
     room.onmessage = (event) => {
         if (event.data.type === 'video_chunk' && isReceiving) {
-            appendBuffer(event.data.payload);
+            // Ensure source buffer is ready and not already processing this chunk
+            if (sourceBuffer && sourceBuffer.buffered.length > 0) {
+                 appendBuffer(event.data.payload);
+            }
         }
     };
     
