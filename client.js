@@ -27,33 +27,17 @@ let isAppending = false;
 let streamActive = false; 
 
 const MIME_TYPE = 'video/webm; codecs="opus,vp8"';
-const CHUNK_INTERVAL_MS = 200; // Generate smaller chunks more frequently
+const CHUNK_INTERVAL_MS = 100; // Even smaller chunks more frequently
+const MAX_CHUNK_SIZE = 8192; // 8KB max per chunk
 
 // --- Utility Functions for Base64 Conversion ---
-function arrayBufferToBase64(buffer) {
-    let binary = '';
-    const bytes = new Uint8Array(buffer);
-    const len = bytes.byteLength;
-    for (let i = 0; i < len; i++) {
-        binary += String.fromCharCode(bytes[i]);
-    }
-    return window.btoa(binary);
+// Remove base64 functions and replace with direct binary handling
+function arrayBufferToUint8Array(buffer) {
+    return new Uint8Array(buffer);
 }
 
-function base64ToArrayBuffer(base64) {
-    try {
-        const binary_string = window.atob(base64);
-        const len = binary_string.length;
-        const bytes = new Uint8Array(len);
-        for (let i = 0; i < len; i++) {
-            bytes[i] = binary_string.charCodeAt(i);
-        }
-        return bytes.buffer;
-    } catch (e) {
-        console.error("[VIEWER] Error decoding base64 string:", e);
-        console.log("[VIEWER] Problematic base64 string (first 100 chars):", base64.substring(0, 100));
-        return null; // Return null to indicate failure
-    }
+function uint8ArrayToArrayBuffer(uint8Array) {
+    return uint8Array.buffer.slice(uint8Array.byteOffset, uint8Array.byteOffset + uint8Array.byteLength);
 }
 
 // --- Broadcaster Functions ---
@@ -159,11 +143,27 @@ const startBroadcasting = async () => {
         mediaRecorder.addEventListener('dataavailable', (event) => {
             if (event.data && event.data.size > 0) {
                 event.data.arrayBuffer().then(buffer => {
-                    if (room.peers[room.clientId] && isBroadcasting) { // check if still connected
-                        // Convert ArrayBuffer to Base64 to ensure reliable transport
-                        const base64Chunk = arrayBufferToBase64(buffer);
-                        console.log(`[BROADCASTER] Sending chunk. Original size: ${buffer.byteLength} bytes. Base64 size: ${base64Chunk.length}`);
-                        room.send({ type: 'video_chunk', chunk: base64Chunk });
+                    if (room.peers[room.clientId] && isBroadcasting) {
+                        // Split large chunks into smaller pieces
+                        const uint8Array = arrayBufferToUint8Array(buffer);
+                        const totalChunks = Math.ceil(uint8Array.length / MAX_CHUNK_SIZE);
+                        
+                        for (let i = 0; i < totalChunks; i++) {
+                            const start = i * MAX_CHUNK_SIZE;
+                            const end = Math.min(start + MAX_CHUNK_SIZE, uint8Array.length);
+                            const chunkPart = uint8Array.slice(start, end);
+                            
+                            console.log(`[BROADCASTER] Sending chunk ${chunkSequence} (part ${i + 1}/${totalChunks}). Size: ${chunkPart.length} bytes`);
+                            
+                            room.send({ 
+                                type: 'video_chunk', 
+                                chunk: Array.from(chunkPart), // Convert to regular array for transmission
+                                sequence: chunkSequence++,
+                                partIndex: i,
+                                totalParts: totalChunks,
+                                timestamp: Date.now()
+                            });
+                        }
                     }
                 });
             }
@@ -263,7 +263,9 @@ const stopReceiving = () => {
     streamActive = false; // Mark the stream as inactive
     
     console.log(`[VIEWER] Clearing chunk queue. Size was: ${chunkQueue.length}`);
-    chunkQueue.length = 0; // Clear the queue
+    chunkQueue.length = 0;
+    receivedChunks.clear(); // Clear received chunks map
+    expectedSequence = 0; // Reset sequence
 
     if (mediaSource && mediaSource.readyState === 'open') {
         try {
@@ -384,25 +386,61 @@ async function initialize() {
     // Handle incoming video chunks
     room.onmessage = (event) => {
         if (event.data.type === 'video_chunk' && isReceiving && streamActive) {
-            const base64Chunk = event.data.chunk;
+            const { chunk, sequence, partIndex, totalParts, timestamp } = event.data;
             
-            if (typeof base64Chunk !== 'string' || base64Chunk.length === 0) {
-                console.warn('[VIEWER] Received chunk with invalid or empty payload.', event.data);
+            if (!Array.isArray(chunk) || chunk.length === 0) {
+                console.warn('[VIEWER] Received chunk with invalid payload.', event.data);
                 return;
             }
 
-            // Decode the base64 string back to an ArrayBuffer
-            const chunkData = base64ToArrayBuffer(base64Chunk);
-            if (chunkData && chunkData.byteLength > 0) {
-                    try {
-                    // console.log(`[VIEWER] Received chunk. Decoded size: ${chunkData.byteLength} bytes.`);
-                    chunkQueue.push(chunkData);
-                    processChunkQueue();
-                } catch (e) {
-                    console.error('[VIEWER] Error processing chunk:', e);
+            try {
+                // Convert array back to Uint8Array
+                const uint8Array = new Uint8Array(chunk);
+                console.log(`[VIEWER] Received chunk ${sequence} (part ${partIndex + 1}/${totalParts}). Size: ${uint8Array.length} bytes`);
+                
+                // Store chunk part
+                const chunkKey = `${sequence}`;
+                if (!receivedChunks.has(chunkKey)) {
+                    receivedChunks.set(chunkKey, { parts: new Array(totalParts), receivedParts: 0, totalParts });
                 }
-            } else {
-                console.warn('[VIEWER] Base64 decoding resulted in an empty chunk.');
+                
+                const chunkData = receivedChunks.get(chunkKey);
+                if (!chunkData.parts[partIndex]) {
+                    chunkData.parts[partIndex] = uint8Array;
+                    chunkData.receivedParts++;
+                }
+                
+                // If we have all parts, reconstruct the chunk
+                if (chunkData.receivedParts === chunkData.totalParts) {
+                    const totalLength = chunkData.parts.reduce((sum, part) => sum + part.length, 0);
+                    const completeChunk = new Uint8Array(totalLength);
+                    let offset = 0;
+                    
+                    for (const part of chunkData.parts) {
+                        completeChunk.set(part, offset);
+                        offset += part.length;
+                    }
+                    
+                    console.log(`[VIEWER] Reconstructed complete chunk ${sequence}. Final size: ${completeChunk.length} bytes`);
+                    
+                    // Convert to ArrayBuffer and add to queue
+                    const arrayBuffer = uint8ArrayToArrayBuffer(completeChunk);
+                    chunkQueue.push(arrayBuffer);
+                    receivedChunks.delete(chunkKey);
+                    
+                    processChunkQueue();
+                }
+                
+                // Clean up old chunks (older than 5 seconds)
+                const now = Date.now();
+                for (const [key, data] of receivedChunks.entries()) {
+                    if (now - timestamp > 5000) {
+                        receivedChunks.delete(key);
+                    }
+                }
+                
+            } catch (e) {
+                console.error('[VIEWER] Error processing chunk:', e);
             }
         }
     };
