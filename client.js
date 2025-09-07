@@ -23,6 +23,8 @@ let isReceiving = false;
 let broadcasterId = null;
 const chunkQueue = [];
 let isAppending = false;
+// A flag to ensure we don't operate on a closed stream
+let streamActive = false; 
 
 const MIME_TYPE = 'video/webm; codecs="opus,vp8"';
 
@@ -152,8 +154,10 @@ const startBroadcasting = async () => {
                     if (room.peers[room.clientId] && isBroadcasting) { // check if still connected
                         // Convert ArrayBuffer to Base64 to ensure reliable transport
                         const base64Chunk = arrayBufferToBase64(buffer);
-                        console.log(`[BROADCASTER] Sending chunk. Original size: ${buffer.byteLength} bytes. Base64 size: ${base64Chunk.length}`);
-                        room.send({ type: 'video_chunk', payload: base64Chunk });
+                        // Wrap in a JSON object to prevent corruption or misinterpretation of the raw string.
+                        const payload = JSON.stringify({ chunk: base64Chunk });
+                        console.log(`[BROADCASTER] Sending chunk. Original size: ${buffer.byteLength} bytes. JSON payload size: ${payload.length}`);
+                        room.send({ type: 'video_chunk', payload: payload });
                     }
                 });
             }
@@ -212,6 +216,7 @@ const startReceiving = () => {
         return;
     }
     isReceiving = true;
+    streamActive = true; // Mark the stream as active
     
     mediaSource = new MediaSource();
     videoPlayer.src = URL.createObjectURL(mediaSource);
@@ -232,12 +237,12 @@ const startReceiving = () => {
             });
 
             // The 'first_chunk' logic is removed from here as it was problematic.
-            // This means joining mid-stream is currently broken.
             // A robust solution would involve requesting the init segment from the broadcaster.
             
             processChunkQueue(); // Start processing the queue
         } catch (e) {
             console.error('[VIEWER] Exception creating source buffer:', e);
+            stopReceiving(); // Clean up if setup fails
         }
     });
 
@@ -253,6 +258,7 @@ const stopReceiving = () => {
     console.log('[VIEWER] Stopping receiving stream.');
     if (!isReceiving) return;
     isReceiving = false;
+    streamActive = false; // Mark the stream as inactive
     
     console.log(`[VIEWER] Clearing chunk queue. Size was: ${chunkQueue.length}`);
     chunkQueue.length = 0; // Clear the queue
@@ -276,7 +282,8 @@ const stopReceiving = () => {
 };
 
 const processChunkQueue = () => {
-    if (!sourceBuffer || sourceBuffer.updating || chunkQueue.length === 0 || isAppending) {
+    // Extra guard: ensure the stream is still supposed to be active
+    if (!sourceBuffer || sourceBuffer.updating || chunkQueue.length === 0 || isAppending || !streamActive) {
         return;
     }
 
@@ -351,7 +358,14 @@ function updateUI() {
 // --- WebSim Initialization ---
 
 async function initialize() {
-    await room.initialize();
+    try {
+        await room.initialize();
+    } catch (error) {
+        console.error("Failed to initialize WebSim room:", error);
+        statusEl.textContent = "Error: Could not connect to streaming service. Please refresh.";
+        startStreamBtn.disabled = true;
+        return;
+    }
     
     usernameEl.textContent = room.peers[room.clientId].username;
     statusEl.textContent = 'Status: Connected';
@@ -368,8 +382,24 @@ async function initialize() {
 
     // Handle incoming video chunks
     room.onmessage = (event) => {
-        if (event.data.type === 'video_chunk' && isReceiving) {
-            const base64Chunk = event.data.payload;
+        if (event.data.type === 'video_chunk' && isReceiving && streamActive) {
+            const rawPayload = event.data.payload;
+            
+            if (typeof rawPayload !== 'string' || rawPayload.length === 0) {
+                console.warn('[VIEWER] Received chunk with invalid or empty raw payload.', rawPayload);
+                return;
+            }
+
+            let parsedPayload;
+            try {
+                parsedPayload = JSON.parse(rawPayload);
+            } catch (e) {
+                console.error('[VIEWER] Failed to parse JSON payload:', e);
+                console.log('[VIEWER] Problematic raw payload:', rawPayload);
+                return;
+            }
+
+            const base64Chunk = parsedPayload.chunk;
 
             if (typeof base64Chunk === 'string' && base64Chunk.length > 0) {
                 // Decode the base64 string back to an ArrayBuffer
@@ -386,7 +416,7 @@ async function initialize() {
                     console.warn('[VIEWER] Base64 decoding resulted in an empty chunk.');
                 }
             } else {
-                 console.warn('[VIEWER] Received a video chunk with an invalid or empty payload. Type:', typeof base64Chunk, 'Payload:', event.data.payload);
+                 console.warn('[VIEWER] Parsed payload did not contain a valid chunk string.', parsedPayload);
             }
         }
     };
