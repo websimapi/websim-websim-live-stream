@@ -25,6 +25,9 @@ const chunkQueue = [];
 let isAppending = false;
 // A flag to ensure we don't operate on a closed stream
 let streamActive = false; 
+let chunkSequence = 0;
+let expectedSequence = 0;
+const receivedChunks = new Map();
 
 const MIME_TYPE = 'video/webm; codecs="opus,vp8"';
 const CHUNK_INTERVAL_MS = 100; // Even smaller chunks more frequently
