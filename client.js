@@ -27,6 +27,7 @@ let isAppending = false;
 let streamActive = false; 
 
 const MIME_TYPE = 'video/webm; codecs="opus,vp8"';
+const CHUNK_INTERVAL_MS = 200; // Generate smaller chunks more frequently
 
 // --- Utility Functions for Base64 Conversion ---
 function arrayBufferToBase64(buffer) {
@@ -59,6 +60,12 @@ function base64ToArrayBuffer(base64) {
 
 const startBroadcasting = async () => {
     try {
+        if (!MediaRecorder.isTypeSupported(MIME_TYPE)) {
+            const errorMsg = `[BROADCASTER] Your browser does not support the required media format: ${MIME_TYPE}`;
+            console.error(errorMsg);
+            alert(errorMsg);
+            return;
+        }
         console.log('[BROADCASTER] Attempting to start broadcast...');
         const wantWebcam = webcamCheckbox.checked;
         const wantMic = micCheckbox.checked;
@@ -114,9 +121,12 @@ const startBroadcasting = async () => {
         });
         
         // Stop stream if user stops sharing via browser UI
-        const videoTrack = localStream.getVideoTracks()[0];
-        if (videoTrack) {
-            videoTrack.addEventListener('ended', stopBroadcasting);
+        const mainTrack = localStream.getVideoTracks()[0] || localStream.getAudioTracks()[0];
+        if (mainTrack) {
+            mainTrack.onended = () => {
+                console.log("[BROADCASTER] Main stream track ended. Stopping broadcast.");
+                stopBroadcasting();
+            };
         }
 
 
@@ -139,8 +149,6 @@ const startBroadcasting = async () => {
                 username: room.peers[room.clientId].username,
                 startTime: Date.now()
             },
-            // Clear any old chunk data
-            first_chunk: null 
         });
         broadcasterId = room.clientId;
         
@@ -154,17 +162,15 @@ const startBroadcasting = async () => {
                     if (room.peers[room.clientId] && isBroadcasting) { // check if still connected
                         // Convert ArrayBuffer to Base64 to ensure reliable transport
                         const base64Chunk = arrayBufferToBase64(buffer);
-                        // Wrap in a JSON object to prevent corruption or misinterpretation of the raw string.
-                        const payload = JSON.stringify({ chunk: base64Chunk });
-                        console.log(`[BROADCASTER] Sending chunk. Original size: ${buffer.byteLength} bytes. JSON payload size: ${payload.length}`);
-                        room.send({ type: 'video_chunk', payload: payload });
+                        console.log(`[BROADCASTER] Sending chunk. Original size: ${buffer.byteLength} bytes. Base64 size: ${base64Chunk.length}`);
+                        room.send({ type: 'video_chunk', chunk: base64Chunk });
                     }
                 });
             }
         });
         
-        mediaRecorder.start(1000); // chunk every 1 second
-        console.log('[BROADCASTER] MediaRecorder started, chunking every 1000ms.');
+        mediaRecorder.start(CHUNK_INTERVAL_MS); 
+        console.log(`[BROADCASTER] MediaRecorder started, chunking every ${CHUNK_INTERVAL_MS}ms.`);
 
     } catch (err) {
         console.error('Error starting stream:', err);
@@ -200,7 +206,7 @@ const stopBroadcasting = async () => {
     // Only clear broadcaster if I am the one who was broadcasting
     if (broadcasterId === room.clientId) {
         console.log('[BROADCASTER] Clearing broadcaster status from room state.');
-        await room.updateRoomState({ broadcaster: null, first_chunk: null });
+        await room.updateRoomState({ broadcaster: null });
         broadcasterId = null;
         updateUI();
     }
@@ -232,12 +238,8 @@ const startReceiving = () => {
             // Add an 'updateend' listener to process the next chunk in the queue
             sourceBuffer.addEventListener('updateend', () => {
                 isAppending = false;
-                // console.log('[VIEWER] SourceBuffer update ended. Buffered time:', sourceBuffer.buffered.length ? sourceBuffer.buffered.end(0) : '0');
                 processChunkQueue(); // Process next chunk
             });
-
-            // The 'first_chunk' logic is removed from here as it was problematic.
-            // A robust solution would involve requesting the init segment from the broadcaster.
             
             processChunkQueue(); // Start processing the queue
         } catch (e) {
@@ -290,7 +292,6 @@ const processChunkQueue = () => {
     isAppending = true;
     const chunk = chunkQueue.shift();
     try {
-        // console.log(`[VIEWER] Appending buffer of size ${chunk.byteLength}. Queue size: ${chunkQueue.length}`);
         sourceBuffer.appendBuffer(chunk);
     } catch (e) {
         console.error('[VIEWER] Error appending buffer:', e);
@@ -383,40 +384,25 @@ async function initialize() {
     // Handle incoming video chunks
     room.onmessage = (event) => {
         if (event.data.type === 'video_chunk' && isReceiving && streamActive) {
-            const rawPayload = event.data.payload;
+            const base64Chunk = event.data.chunk;
             
-            if (typeof rawPayload !== 'string' || rawPayload.length === 0) {
-                console.warn('[VIEWER] Received chunk with invalid or empty raw payload.', rawPayload);
+            if (typeof base64Chunk !== 'string' || base64Chunk.length === 0) {
+                console.warn('[VIEWER] Received chunk with invalid or empty payload.', event.data);
                 return;
             }
 
-            let parsedPayload;
-            try {
-                parsedPayload = JSON.parse(rawPayload);
-            } catch (e) {
-                console.error('[VIEWER] Failed to parse JSON payload:', e);
-                console.log('[VIEWER] Problematic raw payload:', rawPayload);
-                return;
-            }
-
-            const base64Chunk = parsedPayload.chunk;
-
-            if (typeof base64Chunk === 'string' && base64Chunk.length > 0) {
-                // Decode the base64 string back to an ArrayBuffer
-                const chunkData = base64ToArrayBuffer(base64Chunk);
-                if (chunkData && chunkData.byteLength > 0) {
-                     try {
-                        // console.log(`[VIEWER] Received chunk. Decoded size: ${chunkData.byteLength} bytes.`);
-                        chunkQueue.push(chunkData);
-                        processChunkQueue();
-                    } catch (e) {
-                        console.error('[VIEWER] Error processing chunk:', e);
-                    }
-                } else {
-                    console.warn('[VIEWER] Base64 decoding resulted in an empty chunk.');
+            // Decode the base64 string back to an ArrayBuffer
+            const chunkData = base64ToArrayBuffer(base64Chunk);
+            if (chunkData && chunkData.byteLength > 0) {
+                    try {
+                    // console.log(`[VIEWER] Received chunk. Decoded size: ${chunkData.byteLength} bytes.`);
+                    chunkQueue.push(chunkData);
+                    processChunkQueue();
+                } catch (e) {
+                    console.error('[VIEWER] Error processing chunk:', e);
                 }
             } else {
-                 console.warn('[VIEWER] Parsed payload did not contain a valid chunk string.', parsedPayload);
+                console.warn('[VIEWER] Base64 decoding resulted in an empty chunk.');
             }
         }
     };

@@ -150,6 +150,13 @@ button:disabled {
     min-height: 1.2em;
 }
 
+#peer-info {
+    display: flex;
+    justify-content: center;
+    gap: 1rem;
+    font-size: 0.9rem;
+}
+
 #username {
     font-weight: bold;
     color: #fff;
