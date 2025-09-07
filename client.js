@@ -26,23 +26,6 @@ let isAppending = false;
 
 const MIME_TYPE = 'video/webm; codecs="opus,vp8"';
 
-// --- Helper: Robust ArrayBuffer to Base64 conversion ---
-function arrayBufferToBase64(buffer) {
-    return new Promise((resolve, reject) => {
-        const blob = new Blob([buffer], { type: MIME_TYPE });
-        const reader = new FileReader();
-        reader.onload = () => {
-            // result is a data URL like "data:video/webm;base64,..."
-            // We only want the base64 part after the comma.
-            const dataUrl = reader.result;
-            const base64String = dataUrl.split(',')[1];
-            resolve(base64String);
-        };
-        reader.onerror = (error) => reject(error);
-        reader.readAsDataURL(blob);
-    });
-}
-
 // --- Broadcaster Functions ---
 
 const startBroadcasting = async () => {
@@ -140,12 +123,9 @@ const startBroadcasting = async () => {
             if (event.data && event.data.size > 0) {
                 event.data.arrayBuffer().then(buffer => {
                     if (room.peers[room.clientId] && isBroadcasting) { // check if still connected
-                        arrayBufferToBase64(buffer).then(base64Chunk => {
-                            console.log(`[BROADCASTER] Sending chunk, original size: ${buffer.byteLength}, base64 size: ${base64Chunk.length}`);
-                            room.send({ type: 'video_chunk', payload: base64Chunk });
-                        }).catch(err => {
-                            console.error("[BROADCASTER] Error converting buffer to base64:", err);
-                        });
+                        // Send the raw ArrayBuffer directly, which is more efficient and robust.
+                        console.log(`[BROADCASTER] Sending chunk, size: ${buffer.byteLength}`);
+                        room.send({ type: 'video_chunk', payload: buffer });
                     }
                 });
             }
@@ -361,30 +341,16 @@ async function initialize() {
     // Handle incoming video chunks
     room.onmessage = (event) => {
         if (event.data.type === 'video_chunk' && isReceiving) {
-            let base64Chunk = event.data.payload;
+            // The payload is now expected to be an ArrayBuffer directly.
+            const chunkData = event.data.payload;
 
-            if (typeof base64Chunk === 'string' && base64Chunk.length > 0) {
+            if (chunkData instanceof ArrayBuffer && chunkData.byteLength > 0) {
                 try {
-                    // Decode Base64 string back to an ArrayBuffer.
-                    const binaryString = atob(base64Chunk);
-                    const len = binaryString.length;
-                    const bytes = new Uint8Array(len);
-                    for (let i = 0; i < len; i++) {
-                        bytes[i] = binaryString.charCodeAt(i);
-                    }
-                    const chunkData = bytes.buffer;
-
-                    if (chunkData.byteLength > 0) {
-                        // console.log(`[VIEWER] Received and decoded chunk of size ${chunkData.byteLength}`);
-                        chunkQueue.push(chunkData);
-                        processChunkQueue();
-                    } else {
-                        console.warn('[VIEWER] Decoded chunk has zero byteLength.');
-                    }
+                    // console.log(`[VIEWER] Received chunk of size ${chunkData.byteLength}`);
+                    chunkQueue.push(chunkData);
+                    processChunkQueue();
                 } catch (e) {
-                    console.error('[VIEWER] Error decoding base64 chunk:', e);
-                    // Log the problematic payload for debugging, but truncate it to avoid flooding the console.
-                    console.error('[VIEWER] Problematic payload (first 100 chars):', base64Chunk.substring(0, 100));
+                    console.error('[VIEWER] Error processing chunk:', e);
                 }
             } else {
                  console.warn('[VIEWER] Received a video chunk with an invalid or empty payload.', event.data.payload);
