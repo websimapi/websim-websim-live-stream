@@ -123,8 +123,12 @@ const startBroadcasting = async () => {
             if (event.data && event.data.size > 0) {
                 event.data.arrayBuffer().then(buffer => {
                     if (room.peers[room.clientId] && isBroadcasting) { // check if still connected
-                        console.log(`[BROADCASTER] Sending chunk, size: ${buffer.byteLength}`);
-                        room.send({ type: 'video_chunk', payload: buffer });
+                        // Convert ArrayBuffer to Base64 string to ensure it's sent correctly.
+                        const base64Chunk = btoa(
+                            new Uint8Array(buffer).reduce((data, byte) => data + String.fromCharCode(byte), '')
+                        );
+                        console.log(`[BROADCASTER] Sending chunk, original size: ${buffer.byteLength}, base64 size: ${base64Chunk.length}`);
+                        room.send({ type: 'video_chunk', payload: base64Chunk });
                     }
                 });
             }
@@ -340,28 +344,31 @@ async function initialize() {
     // Handle incoming video chunks
     room.onmessage = (event) => {
         if (event.data.type === 'video_chunk' && isReceiving) {
-            let chunkData = event.data.payload;
+            let base64Chunk = event.data.payload;
 
-            // FIX: The ArrayBuffer from the sender is likely serialized into a plain object
-            // during transit. We need to reconstruct it into a proper ArrayBuffer.
-            if (chunkData && typeof chunkData === 'object' && !(chunkData instanceof ArrayBuffer)) {
+            if (typeof base64Chunk === 'string' && base64Chunk.length > 0) {
                 try {
-                    // Assuming the object looks like { '0': byte, '1': byte, ... }
-                    const values = Object.values(chunkData);
-                    const uint8Array = new Uint8Array(values);
-                    chunkData = uint8Array.buffer; // .appendBuffer can take an ArrayBuffer
+                    // Decode Base64 string back to an ArrayBuffer.
+                    const binaryString = atob(base64Chunk);
+                    const len = binaryString.length;
+                    const bytes = new Uint8Array(len);
+                    for (let i = 0; i < len; i++) {
+                        bytes[i] = binaryString.charCodeAt(i);
+                    }
+                    const chunkData = bytes.buffer;
+
+                    if (chunkData.byteLength > 0) {
+                        // console.log(`[VIEWER] Received and decoded chunk of size ${chunkData.byteLength}`);
+                        chunkQueue.push(chunkData);
+                        processChunkQueue();
+                    } else {
+                        console.warn('[VIEWER] Decoded chunk has zero byteLength.');
+                    }
                 } catch (e) {
-                    console.error("[VIEWER] Failed to reconstruct ArrayBuffer from payload:", e, chunkData);
-                    return; // Skip this chunk if it's malformed
+                    console.error('[VIEWER] Error decoding base64 chunk:', e);
                 }
-            }
-            
-            if (chunkData instanceof ArrayBuffer && chunkData.byteLength > 0) {
-                // console.log(`[VIEWER] Received and processed chunk of size ${chunkData.byteLength} from ${event.data.username}`);
-                chunkQueue.push(chunkData);
-                processChunkQueue();
             } else {
-                 console.warn('[VIEWER] Received a video chunk with an invalid or empty payload.', chunkData);
+                 console.warn('[VIEWER] Received a video chunk with an invalid or empty payload.', event.data.payload);
             }
         }
     };
