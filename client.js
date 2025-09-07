@@ -18,6 +18,8 @@ let sourceBuffer;
 let isBroadcasting = false;
 let isReceiving = false;
 let broadcasterId = null;
+const chunkQueue = [];
+let isAppending = false;
 
 const MIME_TYPE = 'video/webm; codecs="opus,vp8"';
 
@@ -108,6 +110,7 @@ const startBroadcasting = async () => {
             if (event.data && event.data.size > 0) {
                 event.data.arrayBuffer().then(buffer => {
                     if (room.peers[room.clientId] && isBroadcasting) { // check if still connected
+                        // Send all chunks via room.send
                         room.send({ type: 'video_chunk', payload: buffer });
                     }
                 });
@@ -117,13 +120,14 @@ const startBroadcasting = async () => {
         const sendFirstChunk = (event) => {
             if (event.data && event.data.size > 0) {
                  event.data.arrayBuffer().then(buffer => {
-                    // This first chunk contains initialization data for the MediaSource
+                    // This first chunk contains initialization data. Store it for late joiners.
                     room.updateRoomState({ first_chunk: Array.from(new Uint8Array(buffer)) });
                 });
-                // Send this first chunk via the regular channel too, for good measure
+                // Send this first chunk via the regular channel too.
                 sendChunk(event);
                 // Remove this specific listener after it has run once
                 mediaRecorder.removeEventListener('dataavailable', sendFirstChunk);
+                // All subsequent chunks will be handled by the 'sendChunk' listener
             }
         };
 
@@ -183,11 +187,18 @@ const startReceiving = () => {
             sourceBuffer = mediaSource.addSourceBuffer(MIME_TYPE);
             sourceBuffer.mode = 'sequence';
 
-            // If we already have the first chunk, append it.
-            if (room.roomState.first_chunk && sourceBuffer.buffered.length === 0) {
+            // Add an 'updateend' listener to process the next chunk in the queue
+            sourceBuffer.addEventListener('updateend', () => {
+                isAppending = false;
+                processChunkQueue(); // Process next chunk
+            });
+
+            // If we have the first chunk from roomState (for late joiners), add it to the queue
+            if (room.roomState.first_chunk) {
                 const firstChunk = new Uint8Array(room.roomState.first_chunk);
-                appendBuffer(firstChunk.buffer);
+                chunkQueue.unshift(firstChunk.buffer); // Add to the front
             }
+            processChunkQueue(); // Start processing the queue
         } catch (e) {
             console.error('Exception creating source buffer:', e);
         }
@@ -203,10 +214,14 @@ const startReceiving = () => {
 const stopReceiving = () => {
     if (!isReceiving) return;
     isReceiving = false;
+    
+    chunkQueue.length = 0; // Clear the queue
 
     if (mediaSource && mediaSource.readyState === 'open') {
         try {
-            mediaSource.endOfStream();
+            if (sourceBuffer && !sourceBuffer.updating) {
+                 mediaSource.endOfStream();
+            }
         } catch (e) {
             console.error('Error ending stream:', e);
         }
@@ -214,16 +229,27 @@ const stopReceiving = () => {
     mediaSource = null;
     sourceBuffer = null;
     videoPlayer.src = '';
+    videoPlayer.load(); // Reset video element
     videoPlayer.muted = true;
     updateUI();
 };
 
-const appendBuffer = (buffer) => {
-    if (sourceBuffer && !sourceBuffer.updating) {
-        try {
-            sourceBuffer.appendBuffer(buffer);
-        } catch (e) {
-            console.error('Error appending buffer:', e);
+const processChunkQueue = () => {
+    if (!sourceBuffer || sourceBuffer.updating || chunkQueue.length === 0 || isAppending) {
+        return;
+    }
+
+    isAppending = true;
+    const chunk = chunkQueue.shift();
+    try {
+        sourceBuffer.appendBuffer(chunk);
+    } catch (e) {
+        console.error('Error appending buffer:', e);
+        // If append fails, reset state to allow retrying
+        isAppending = false; 
+        if (e.name === 'QuotaExceededError') {
+             console.warn('Buffer quota exceeded. Clearing buffer.');
+             // Advanced handling could go here, e.g., clearing some buffered ranges
         }
     }
 };
@@ -271,21 +297,13 @@ async function initialize() {
     // Listen for room state changes (e.g., broadcaster joining/leaving)
     room.subscribeRoomState((state) => {
         updateUI();
-        
-        // Special handling for first_chunk for late joiners
-        if (isReceiving && state.first_chunk && sourceBuffer && sourceBuffer.buffered.length === 0) {
-             const firstChunk = new Uint8Array(state.first_chunk);
-             appendBuffer(firstChunk.buffer);
-        }
     });
 
     // Handle incoming video chunks
     room.onmessage = (event) => {
         if (event.data.type === 'video_chunk' && isReceiving) {
-            // Ensure source buffer is ready and not already processing this chunk
-            if (sourceBuffer && sourceBuffer.buffered.length > 0) {
-                 appendBuffer(event.data.payload);
-            }
+            chunkQueue.push(event.data.payload);
+            processChunkQueue();
         }
     };
     
